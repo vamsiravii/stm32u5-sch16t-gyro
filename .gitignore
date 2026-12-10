@@ -1,0 +1,17 @@
+# Build artifacts
+Debug/
+Release/
+*.o
+*.d
+*.elf
+*.bin
+*.hex
+*.map
+*.list
+
+# Host test binary
+tests/test_sch16t
+tests/*.dSYM/
+
+# OS files
+.DS_Store
