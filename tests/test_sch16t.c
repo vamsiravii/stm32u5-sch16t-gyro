@@ -380,8 +380,11 @@ void HAL_GPIO_WritePin(GPIO_TypeDef *GPIOx, uint16_t GPIO_Pin, GPIO_PinState Pin
     }
 }
 
+static int g_pinReads;                               /* GPIO polls by the driver */
+
 GPIO_PinState HAL_GPIO_ReadPin(GPIO_TypeDef *GPIOx, uint16_t GPIO_Pin)
 {
+    g_pinReads++;
     return get_pin(GPIOx, GPIO_Pin) ? GPIO_PIN_SET : GPIO_PIN_RESET;
 }
 
@@ -435,18 +438,27 @@ static void sim_irq(void)
 /* ------------------------------------------------------------------------
  * Main-loop simulation
  * ------------------------------------------------------------------------ */
-static SCH16T_HandleTypeDef *g_loop[4];
+static SCH16T_HandleTypeDef *g_loop[4];      /* handles the "main loop" processes */
 static int g_nloop;
-static bool g_harness;
+static SCH16T_HandleTypeDef *g_tickers[4];   /* handles on the 100 Hz "TIM6" */
+static int g_ntickers;
+static bool g_harness;                       /* bring-up test on the 100 Hz timer */
+static int g_timerIrqs;
 
 static void step_ms(void)
 {
+    if (g_tick % 10U == 0U && (g_ntickers > 0 || g_harness)) {   /* TIM6, 100 Hz */
+        g_timerIrqs++;
+        for (int i = 0; i < g_ntickers; i++)
+            SCH16T_TimerTick(g_tickers[i]);
+        if (g_harness)
+            (void)SCH16T_Test_TimerTick();
+        sim_irq();
+    }
     for (int rep = 0; rep < 3; rep++) {
         sim_irq();
         for (int i = 0; i < g_nloop; i++)
             SCH16T_Process(g_loop[i]);
-        if (g_harness)
-            (void)SCH16T_Test_Process();
         sim_irq();
     }
     g_tick++;
@@ -495,6 +507,7 @@ static void fresh_world(void)
     memset(g_pin, 0, sizeof(g_pin));
     g_nsims = 0;
     g_nloop = 0;
+    g_ntickers = 0;
     g_harness = false;
     g_stuck = g_spiErrorNext = false;
     g_csViolations = g_sizeErrors = 0;
@@ -875,40 +888,168 @@ static void test_bus_sharing(void)
     CHECK(SCH16T_StartRead(&hA, 5) == SCH16T_ERROR, "needs Init again after DeInit");
 }
 
+/* ------------------------------------------------------------------------
+ * Timer mode: 100 readings per second, all from interrupts
+ * ------------------------------------------------------------------------ */
+static int g_cbCount;
+static uint32_t g_cbTicks[4096];
+static SCH16T_Data g_cbLast;
+static int g_cbBad;
+
+static void count_cb(SCH16T_HandleTypeDef *dev)
+{
+    SCH16T_Data d;
+    if (mock_primask != 0U)
+        g_cbBad++;                                     /* must not run with IRQs masked */
+    if (!SCH16T_GetData(dev, &d)) {
+        g_cbBad++;
+        return;
+    }
+    if (g_cbCount < 4096)
+        g_cbTicks[g_cbCount] = d.tick;
+    g_cbCount++;
+    g_cbLast = d;
+}
+
+static int samples_between(uint32_t from, uint32_t to)
+{
+    int n = 0;
+    for (int i = 0; i < g_cbCount && i < 4096; i++)
+        if (g_cbTicks[i] >= from && g_cbTicks[i] < to)
+            n++;
+    return n;
+}
+
+static void test_periodic(void)
+{
+    SCH16T_Stats st;
+
+    printf("Timer mode: 100 Hz from TIM6, nothing in the main loop\n");
+    fresh_world();
+    sim_power_on(&simA, 0, &PORTA, 1U << 4);
+    simA.dryPort = &PORTB; simA.dryPin = 1U << 2;       /* DRY wired, but not needed */
+    hA.hspi = &hspi1; hA.csPort = &PORTA; hA.csPin = 1U << 4;
+    hA.dryPort = &PORTB; hA.dryPin = 1U << 2;
+    hA.gyroFilter = SCH16T_FILTER_13HZ; hA.accFilter = SCH16T_FILTER_13HZ;
+    hA.decimation = SCH16T_DEC_738HZ;
+    hA.dataCallback = count_cb;
+    g_cbCount = 0; g_cbBad = 0;
+
+    CHECK(SCH16T_StartPeriodic(&hA) == SCH16T_OK, "StartPeriodic");
+    CHECK(simA.frames == 0 && !SCH16T_IsBusy(&hA), "nothing happens before the first tick");
+    g_tickers[g_ntickers++] = &hA;
+    uint32_t t0 = g_tick;
+    int pinReads0 = g_pinReads;
+    run_ms(12000);
+
+    CHECK(SCH16T_IsReady(&hA) && simA.softResets == 1, "Init ran by itself from the ticks");
+    int n = samples_between(t0 + 2000, t0 + 12000);
+    CHECK(n == 1000, "exactly 100 readings per second: %d in 10 s", n);
+    for (uint32_t sec = 2; sec < 12; sec++) {
+        int k = samples_between(t0 + sec * 1000, t0 + (sec + 1) * 1000);
+        if (k != 100) { CHECK(k == 100, "second %u: %d readings", (unsigned)sec, k); break; }
+    }
+    SCH16T_GetStats(&hA, &st);
+    CHECK(st.overruns == 0 && st.readErrors == 0 && st.restarts == 1, "no overruns/errors (%lu %lu %lu)",
+          (unsigned long)st.overruns, (unsigned long)st.readErrors, (unsigned long)st.restarts);
+    CHECK((int)st.samples == g_cbCount && g_cbBad == 0, "callback once per sample, in interrupt context");
+    CHECK(g_cbLast.rate[0] == 2400 && g_cbLast.acc[2] == 31392 && g_cbLast.temp == 2550, "callback data correct");
+    CHECK(g_pinReads == pinReads0, "no GPIO polling (%d pin reads)", g_pinReads - pinReads0);
+    CHECK(g_nloop == 0, "main loop never called the driver");
+    CHECK(simA.ctrl[SCH16T_REG_CTRL_FILT_RATE] == 0x092, "13 Hz filter set (0x%03X)", simA.ctrl[SCH16T_REG_CTRL_FILT_RATE]);
+    CHECK(g_csViolations == 0, "clean SPI framing");
+
+    printf("Timer mode: occasional bad reads don't restart the sensor\n");
+    SCH16T_GetStats(&hA, &st);
+    uint32_t r0 = st.restarts, e0 = st.readErrors;
+    for (int k = 0; k < 20; k++) {
+        simA.corruptNextCrc = 1;                         /* one bad read every 300 ms */
+        run_ms(300);
+    }
+    SCH16T_GetStats(&hA, &st);
+    CHECK(st.readErrors - e0 == 20 && st.restarts == r0, "20 single errors, no restart (%lu errors, %lu restarts)",
+          (unsigned long)(st.readErrors - e0), (unsigned long)(st.restarts - r0));
+
+    printf("Timer mode: sensor lost and back\n");
+    simA.present = false;
+    run_ms(200);
+    SCH16T_GetStats(&hA, &st);
+    CHECK(st.readErrors >= 10 && st.restarts == 2, "ten failed reads -> Init again (%lu errors, %lu restarts)",
+          (unsigned long)st.readErrors, (unsigned long)st.restarts);
+    run_ms(3500);
+    SCH16T_GetStats(&hA, &st);
+    CHECK(st.restarts >= 4 && st.restarts <= 6, "failed Init retried about once a second (%lu)",
+          (unsigned long)st.restarts);
+    simA.present = true;
+    simA.respondAfter = g_tick;
+    run_ms(3000);
+    uint32_t t1 = g_tick;
+    run_ms(2000);
+    n = samples_between(t1, t1 + 2000);
+    CHECK(SCH16T_IsReady(&hA) && n == 200, "back to 100 Hz (%d in 2 s)", n);
+
+    printf("Timer mode: main loop calling Process too, and SPI briefly busy\n");
+    g_loop[g_nloop++] = &hA;                            /* also from the main loop */
+    hspi1.State = HAL_SPI_STATE_BUSY_TX_RX;             /* another device for 25 ms */
+    run_ms(25);
+    hspi1.State = HAL_SPI_STATE_READY;
+    uint32_t t2 = g_tick;
+    run_ms(3000);
+    n = samples_between(t2 + 1000, t2 + 3000);
+    CHECK(n == 200 && g_csViolations == 0, "still 100 Hz and clean (%d, %d)", n, g_csViolations);
+
+    printf("Timer mode: stop, bad settings\n");
+    SCH16T_StopPeriodic(&hA);
+    run_ms(50);
+    int c = g_cbCount;
+    run_ms(500);
+    CHECK(g_cbCount == c, "no reads after StopPeriodic");
+    g_ntickers = 0;
+    g_nloop = 0;
+
+    fresh_world();
+    sim_power_on(&simA, 0, &PORTA, 1U << 4);
+    hA.hspi = &hspi1; hA.csPort = &PORTA; hA.csPin = 1U << 4;
+    hspi1.Init.CLKPolarity = SPI_POLARITY_HIGH;
+    CHECK(SCH16T_StartPeriodic(&hA) == SCH16T_ERROR && SCH16T_GetError(&hA, NULL) == SCH16T_ERR_SPI_CONFIG,
+          "wrong SPI mode refused");
+    hspi1.Init.CLKPolarity = SPI_POLARITY_LOW;
+    g_tickers[g_ntickers++] = &hA;
+    run_ms(100);
+    CHECK(simA.frames == 0, "nothing sent after a refused start");
+    g_ntickers = 0;
+}
+
 static void test_harness(void)
 {
     extern volatile char sch16t_test_status[32];
     extern volatile float sch16t_gyro_bias_dps[3];
     extern volatile float sch16t_g_mps2;
-    extern volatile uint32_t sch16t_samples, sch16t_errors, sch16t_restarts;
+    extern volatile uint32_t sch16t_errors, sch16t_restarts, sch16t_rate_hz, sch16t_overruns;
     extern volatile uint16_t sch16t_comp_id;
 
-    printf("Bring-up test (sch16t_test.c)\n");
+    printf("Bring-up test (sch16t_test.c) on the 100 Hz timer\n");
     fresh_world();
     sim_power_on(&simA, 0, &PORTA, 1U << 4);
     simA.rate[0] = 80; simA.rate[1] = -32; simA.rate[2] = 16;     /* 0.05, -0.02, 0.01 deg/s */
     simA.acc[0] = 320; simA.acc[1] = -640; simA.acc[2] = 31328;   /* |g| ~ 9.80 */
-    g_harness = true;
     SCH16T_Test_Start(&hspi1, &PORTA, 1U << 4, NULL, 0);
-    bool done = false;
-    for (int i = 0; i < 3000 && !done; i++) {
+    g_harness = true;
+    int pinReads0 = g_pinReads;
+    for (int i = 0; i < 3000 && strcmp((const char *)sch16t_test_status, "PASS (running)") != 0; i++)
         step_ms();
-        done = SCH16T_Test_Process();
-    }
-    CHECK(done, "stationary check finished");
     CHECK(strcmp((const char *)sch16t_test_status, "PASS (running)") == 0, "status '%s'",
           (const char *)sch16t_test_status);
     CHECK(fabsf(sch16t_gyro_bias_dps[0] - 0.05f) < 1e-4f, "bias X %f", (double)sch16t_gyro_bias_dps[0]);
     CHECK(fabsf(sch16t_g_mps2 - 9.8f) < 0.01f, "|g| %f", (double)sch16t_g_mps2);
     CHECK(sch16t_comp_id == 0x23 && sch16t_errors == 0, "IDs shown, no errors");
-    uint32_t n = sch16t_samples;
-    run_ms(100);
-    CHECK(sch16t_samples - n >= 9 && sch16t_samples - n <= 11, "keeps reading at 100 Hz (%lu in 100 ms)",
-          (unsigned long)(sch16t_samples - n));
+    run_ms(3000);
+    CHECK(sch16t_rate_hz == 100 && sch16t_overruns == 0, "sch16t_rate_hz shows %lu", (unsigned long)sch16t_rate_hz);
+    CHECK(g_pinReads == pinReads0, "no polling");
 
     simA.present = false;                              /* unplugged */
     run_ms(150);
-    CHECK(sch16t_restarts >= 1, "restarts Init after ten failed reads");
+    CHECK(sch16t_restarts >= 2, "restarts Init after ten failed reads");
     run_ms(600);
     CHECK(strncmp((const char *)sch16t_test_status, "INIT FAIL e=05 r=0x3C", 21) == 0, "status '%s'",
           (const char *)sch16t_test_status);
@@ -920,24 +1061,28 @@ static void test_harness(void)
           (const char *)sch16t_test_status);
 
     printf("Bring-up test flags a large gyro offset\n");
+    g_harness = false;
+    SCH16T_HandleTypeDef *th = SCH16T_Test_Handle();
+    SCH16T_StopPeriodic(th);
+    for (int i = 0; i < 100 && SCH16T_IsBusy(th); i++)
+        step_ms();
     fresh_world();
     sim_power_on(&simA, 0, &PORTA, 1U << 4);
     simA.rate[1] = 3200;                               /* 2 deg/s at rest */
-    g_harness = true;
     SCH16T_Test_Start(&hspi1, &PORTA, 1U << 4, NULL, 0);
-    done = false;
+    g_harness = true;
+    bool done = false;
     for (int i = 0; i < 3000 && !done; i++) {
         step_ms();
-        done = SCH16T_Test_Process();
+        done = strncmp((const char *)sch16t_test_status, "CHECK", 5) == 0 ||
+               strncmp((const char *)sch16t_test_status, "PASS", 4) == 0;
     }
     CHECK(strcmp((const char *)sch16t_test_status, "CHECK: gyro offset") == 0, "status '%s'",
           (const char *)sch16t_test_status);
     g_harness = false;
-    SCH16T_HandleTypeDef *th = SCH16T_Test_Handle();
-    for (int i = 0; i < 3000 && SCH16T_IsBusy(th); i++) {
-        SCH16T_Process(th);
+    SCH16T_StopPeriodic(th);
+    for (int i = 0; i < 100 && SCH16T_IsBusy(th); i++)
         step_ms();
-    }
     CHECK(SCH16T_DeInit(th) == SCH16T_OK, "harness handle released");
 }
 
@@ -951,6 +1096,7 @@ int main(void)
     test_init_faults();
     test_dry_and_reset_pin();
     test_bus_sharing();
+    test_periodic();
     test_harness();
 
     CHECK(g_blocking == 0, "blocking HAL calls: %d", g_blocking);

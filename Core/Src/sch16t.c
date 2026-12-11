@@ -29,11 +29,11 @@
  *   47..8 followed by eight zero bits.
  *
  * Who touches the handle when:
- *   phase IDLE / WAIT -> only the caller's context (start functions,
- *                        SCH16T_Process); no frame is in flight.
- *   phase XFER        -> only the SPI interrupt callbacks, except the
- *                        SCH16T_Process watchdog, which runs with
- *                        interrupts briefly disabled.
+ *   The start functions, SCH16T_Process and SCH16T_TimerTick run with
+ *   interrupts off (a few us each), so they can be called from the main
+ *   loop or a timer interrupt without interleaving. The SPI callbacks
+ *   only act on a handle whose frame is in flight (phase XFER), which the
+ *   others leave alone apart from the transfer watchdog.
  */
 
 #include "sch16t.h"
@@ -182,19 +182,51 @@ static const struct SCH16T_Item s_statusItems[] = {
  * Frame helpers
  * ========================================================================= */
 
-/** CRC-8 of a 48-bit frame (bits 47..8). Matches the data sheet examples
- *  0x0D68000001D3, 0x0D680000038D and 0x80200FFE00AD. */
+/** CRC-8 of a 48-bit frame (bits 47..8): polynomial 0x2F, as the data
+ *  sheet defines it (register 0xFF, message followed by eight zero bits).
+ *  Done a byte at a time with a table; starting the table form at 0x42 is
+ *  the same calculation. Matches the data sheet examples 0x0D68000001D3,
+ *  0x0D680000038D and 0x80200FFE00AD. */
 static uint8_t crc8(uint64_t frame)
 {
-    uint8_t crc = 0xFFU;
+    static const uint8_t t[256] = {
+    0x00U, 0x2FU, 0x5EU, 0x71U, 0xBCU, 0x93U, 0xE2U, 0xCDU,
+    0x57U, 0x78U, 0x09U, 0x26U, 0xEBU, 0xC4U, 0xB5U, 0x9AU,
+    0xAEU, 0x81U, 0xF0U, 0xDFU, 0x12U, 0x3DU, 0x4CU, 0x63U,
+    0xF9U, 0xD6U, 0xA7U, 0x88U, 0x45U, 0x6AU, 0x1BU, 0x34U,
+    0x73U, 0x5CU, 0x2DU, 0x02U, 0xCFU, 0xE0U, 0x91U, 0xBEU,
+    0x24U, 0x0BU, 0x7AU, 0x55U, 0x98U, 0xB7U, 0xC6U, 0xE9U,
+    0xDDU, 0xF2U, 0x83U, 0xACU, 0x61U, 0x4EU, 0x3FU, 0x10U,
+    0x8AU, 0xA5U, 0xD4U, 0xFBU, 0x36U, 0x19U, 0x68U, 0x47U,
+    0xE6U, 0xC9U, 0xB8U, 0x97U, 0x5AU, 0x75U, 0x04U, 0x2BU,
+    0xB1U, 0x9EU, 0xEFU, 0xC0U, 0x0DU, 0x22U, 0x53U, 0x7CU,
+    0x48U, 0x67U, 0x16U, 0x39U, 0xF4U, 0xDBU, 0xAAU, 0x85U,
+    0x1FU, 0x30U, 0x41U, 0x6EU, 0xA3U, 0x8CU, 0xFDU, 0xD2U,
+    0x95U, 0xBAU, 0xCBU, 0xE4U, 0x29U, 0x06U, 0x77U, 0x58U,
+    0xC2U, 0xEDU, 0x9CU, 0xB3U, 0x7EU, 0x51U, 0x20U, 0x0FU,
+    0x3BU, 0x14U, 0x65U, 0x4AU, 0x87U, 0xA8U, 0xD9U, 0xF6U,
+    0x6CU, 0x43U, 0x32U, 0x1DU, 0xD0U, 0xFFU, 0x8EU, 0xA1U,
+    0xE3U, 0xCCU, 0xBDU, 0x92U, 0x5FU, 0x70U, 0x01U, 0x2EU,
+    0xB4U, 0x9BU, 0xEAU, 0xC5U, 0x08U, 0x27U, 0x56U, 0x79U,
+    0x4DU, 0x62U, 0x13U, 0x3CU, 0xF1U, 0xDEU, 0xAFU, 0x80U,
+    0x1AU, 0x35U, 0x44U, 0x6BU, 0xA6U, 0x89U, 0xF8U, 0xD7U,
+    0x90U, 0xBFU, 0xCEU, 0xE1U, 0x2CU, 0x03U, 0x72U, 0x5DU,
+    0xC7U, 0xE8U, 0x99U, 0xB6U, 0x7BU, 0x54U, 0x25U, 0x0AU,
+    0x3EU, 0x11U, 0x60U, 0x4FU, 0x82U, 0xADU, 0xDCU, 0xF3U,
+    0x69U, 0x46U, 0x37U, 0x18U, 0xD5U, 0xFAU, 0x8BU, 0xA4U,
+    0x05U, 0x2AU, 0x5BU, 0x74U, 0xB9U, 0x96U, 0xE7U, 0xC8U,
+    0x52U, 0x7DU, 0x0CU, 0x23U, 0xEEU, 0xC1U, 0xB0U, 0x9FU,
+    0xABU, 0x84U, 0xF5U, 0xDAU, 0x17U, 0x38U, 0x49U, 0x66U,
+    0xFCU, 0xD3U, 0xA2U, 0x8DU, 0x40U, 0x6FU, 0x1EU, 0x31U,
+    0x76U, 0x59U, 0x28U, 0x07U, 0xCAU, 0xE5U, 0x94U, 0xBBU,
+    0x21U, 0x0EU, 0x7FU, 0x50U, 0x9DU, 0xB2U, 0xC3U, 0xECU,
+    0xD8U, 0xF7U, 0x86U, 0xA9U, 0x64U, 0x4BU, 0x3AU, 0x15U,
+    0x8FU, 0xA0U, 0xD1U, 0xFEU, 0x33U, 0x1CU, 0x6DU, 0x42U
+    };
+    uint8_t crc = 0x42U;
 
-    for (int i = 47; i >= 0; i--) {
-        uint8_t bit = (i >= 8) ? (uint8_t)((frame >> i) & 1U) : 0U;
-        if ((crc & 0x80U) != 0U)
-            crc = (uint8_t)((uint8_t)(crc << 1) ^ 0x2FU ^ bit);
-        else
-            crc = (uint8_t)((uint8_t)(crc << 1) | bit);
-    }
+    for (unsigned i = 0U; i < 5U; i++)
+        crc = t[crc ^ (uint8_t)(frame >> (40U - 8U * i))];
     return crc;
 }
 
@@ -325,6 +357,20 @@ static void finish(SCH16T_HandleTypeDef *dev, SCH16T_Status status,
     dev->errorReg = reg;
     dev->result   = status;
     dev->busy     = false;
+
+    /* bookkeeping for timer mode */
+    if (dev->op == OP_READ) {
+        if (status == SCH16T_OK) {
+            dev->failStreak = 0U;
+            dev->stats.samples++;
+        } else {
+            dev->stats.readErrors++;
+            if (dev->failStreak < 255U)
+                dev->failStreak++;
+        }
+    } else if (dev->op == OP_INIT && status != SCH16T_OK) {
+        dev->retryAt = HAL_GetTick() + SCH16T_TICK_INIT_RETRY_MS;
+    }
 }
 
 /* =========================================================================
@@ -440,6 +486,8 @@ static void op_complete(SCH16T_HandleTypeDef *dev)
         dev->sampleCount++;
         dev->newData = true;
         finish(dev, SCH16T_OK, SCH16T_ERR_NONE, 0U);
+        if (dev->dataCallback != NULL)
+            dev->dataCallback(dev);                /* interrupt context */
         break;
 
     case OP_STATUS:
@@ -638,13 +686,10 @@ static bool filter_ok(uint8_t f)
  * Public API — start operations
  * ========================================================================= */
 
-SCH16T_Status SCH16T_Init(SCH16T_HandleTypeDef *dev)
+/** Settings and SPI configuration check; sets the error if refused. */
+static SCH16T_Status validate(SCH16T_HandleTypeDef *dev)
 {
-    SCH16T_Status st = check_start(dev);
     const SPI_InitTypeDef *s;
-
-    if (st != SCH16T_OK)
-        return st;
 
     if (!filter_ok(dev->gyroFilter) || !filter_ok(dev->accFilter) ||
         dev->decimation > SCH16T_DEC_738HZ) {
@@ -661,6 +706,20 @@ SCH16T_Status SCH16T_Init(SCH16T_HandleTypeDef *dev)
         dev->result = SCH16T_ERROR;
         return SCH16T_ERROR;
     }
+    return SCH16T_OK;
+}
+
+/* The start functions below run with interrupts off (a few us), so they
+ * may be called from the main loop and from a timer interrupt alike. */
+
+static SCH16T_Status do_init(SCH16T_HandleTypeDef *dev)
+{
+    SCH16T_Status st = check_start(dev);
+
+    if (st != SCH16T_OK)
+        return st;
+    if (validate(dev) != SCH16T_OK)
+        return SCH16T_ERROR;
 
     cs_high(dev);
     if (dev->resetPort != NULL)
@@ -677,7 +736,8 @@ SCH16T_Status SCH16T_Init(SCH16T_HandleTypeDef *dev)
                     SCH16T_INIT_TIMEOUT_MS);
 }
 
-SCH16T_Status SCH16T_StartRead(SCH16T_HandleTypeDef *dev, uint32_t timeoutMs)
+/** waitDry: wait for the DRY pin first (manual mode, if wired). */
+static SCH16T_Status do_read(SCH16T_HandleTypeDef *dev, uint32_t timeoutMs, bool waitDry)
 {
     SCH16T_Status st = check_start(dev);
 
@@ -690,30 +750,65 @@ SCH16T_Status SCH16T_StartRead(SCH16T_HandleTypeDef *dev, uint32_t timeoutMs)
     }
     if (timeoutMs == 0U)
         timeoutMs = 1U;
-    return begin_op(dev, OP_READ, s_readItems, N_ITEMS(s_readItems), timeoutMs);
+    if (waitDry)
+        return begin_op(dev, OP_READ, s_readItems, N_ITEMS(s_readItems), timeoutMs);
+    return begin_op(dev, OP_READ, &s_readItems[1], (uint8_t)(N_ITEMS(s_readItems) - 1U), timeoutMs);
+}
+
+SCH16T_Status SCH16T_Init(SCH16T_HandleTypeDef *dev)
+{
+    SCH16T_Status st;
+    uint32_t saved;
+
+    SCH16T_ENTER_CRITICAL(saved);
+    st = do_init(dev);
+    SCH16T_EXIT_CRITICAL(saved);
+    return st;
+}
+
+SCH16T_Status SCH16T_StartRead(SCH16T_HandleTypeDef *dev, uint32_t timeoutMs)
+{
+    SCH16T_Status st;
+    uint32_t saved;
+
+    SCH16T_ENTER_CRITICAL(saved);
+    st = do_read(dev, timeoutMs, true);
+    SCH16T_EXIT_CRITICAL(saved);
+    return st;
 }
 
 SCH16T_Status SCH16T_ReadStatus(SCH16T_HandleTypeDef *dev)
 {
-    SCH16T_Status st = check_start(dev);
+    SCH16T_Status st;
+    uint32_t saved;
 
-    if (st != SCH16T_OK)
-        return st;
-    return begin_op(dev, OP_STATUS, s_statusItems, N_ITEMS(s_statusItems),
-                    SCH16T_OP_TIMEOUT_MS);
+    SCH16T_ENTER_CRITICAL(saved);
+    st = check_start(dev);
+    if (st == SCH16T_OK)
+        st = begin_op(dev, OP_STATUS, s_statusItems, N_ITEMS(s_statusItems),
+                      SCH16T_OP_TIMEOUT_MS);
+    SCH16T_EXIT_CRITICAL(saved);
+    return st;
 }
 
 SCH16T_Status SCH16T_DeInit(SCH16T_HandleTypeDef *dev)
 {
+    uint32_t saved;
+
     if (dev == NULL)
         return SCH16T_ERROR;
-    if (dev->busy)
+    SCH16T_ENTER_CRITICAL(saved);
+    if (dev->busy) {
+        SCH16T_EXIT_CRITICAL(saved);
         return SCH16T_BUSY;
+    }
     for (int i = 0; i < SCH16T_MAX_DEVICES; i++) {
         if (s_devices[i] == dev)
             s_devices[i] = NULL;
     }
+    dev->periodic    = false;
     dev->initialized = false;
+    SCH16T_EXIT_CRITICAL(saved);
     return SCH16T_OK;
 }
 
@@ -721,32 +816,27 @@ SCH16T_Status SCH16T_DeInit(SCH16T_HandleTypeDef *dev)
  * Public API — keep operations moving
  * ========================================================================= */
 
-void SCH16T_Process(SCH16T_HandleTypeDef *dev)
+/** Body of SCH16T_Process; runs with interrupts off. */
+static void process(SCH16T_HandleTypeDef *dev)
 {
-    uint32_t saved;
     uint32_t now;
     uint8_t  phase;
 
-    if (dev == NULL || !dev->busy)
+    if (!dev->busy)
         return;
 
     now = HAL_GetTick();
 
-    /* Watchdog for a frame that never completes. Interrupts off so a
-     * completion cannot slip in between check and finish; one arriving
+    /* Watchdog for a frame that never completes; a completion arriving
      * later finds the handle idle and is ignored. */
-    SCH16T_ENTER_CRITICAL(saved);
     phase = dev->phase;
     if (phase == PHASE_XFER && (now - dev->xferStart) > SCH16T_XFER_TIMEOUT_MS) {
         finish(dev, SCH16T_TIMEOUT, SCH16T_ERR_TIMEOUT, dev->items[dev->item].reg);
-        phase = PHASE_IDLE;
+        return;
     }
-    SCH16T_EXIT_CRITICAL(saved);
-
     if (phase != PHASE_WAIT)
         return;                                /* frame in flight, or finished */
 
-    /* From here no frame is in flight, so no interrupt touches dev. */
     if ((now - dev->opStart) > dev->opTimeout) {
         finish(dev, SCH16T_TIMEOUT, SCH16T_ERR_TIMEOUT, 0U);
         return;
@@ -770,6 +860,92 @@ void SCH16T_Process(SCH16T_HandleTypeDef *dev)
         start_frame(dev);
         break;
     }
+}
+
+void SCH16T_Process(SCH16T_HandleTypeDef *dev)
+{
+    uint32_t saved;
+
+    if (dev == NULL)
+        return;
+    /* Interrupts off for the whole step (a few us), so it can't interleave
+     * with SCH16T_TimerTick or the SPI callbacks. */
+    SCH16T_ENTER_CRITICAL(saved);
+    process(dev);
+    SCH16T_EXIT_CRITICAL(saved);
+}
+
+/* =========================================================================
+ * Public API — timer mode
+ * ========================================================================= */
+
+SCH16T_Status SCH16T_StartPeriodic(SCH16T_HandleTypeDef *dev)
+{
+    uint32_t saved;
+    SCH16T_Status st = SCH16T_OK;
+
+    if (dev == NULL)
+        return SCH16T_ERROR;
+    SCH16T_ENTER_CRITICAL(saved);
+    if (dev->hspi == NULL || dev->csPort == NULL || !register_device(dev)) {
+        dev->error  = SCH16T_ERR_PARAM;
+        dev->result = SCH16T_ERROR;
+        st = SCH16T_ERROR;
+    } else if (validate(dev) != SCH16T_OK) {
+        st = SCH16T_ERROR;
+    } else {
+        memset(&dev->stats, 0, sizeof(dev->stats));
+        dev->failStreak = 0U;
+        dev->retryAt    = HAL_GetTick();       /* first tick starts Init */
+        dev->periodic   = true;
+    }
+    SCH16T_EXIT_CRITICAL(saved);
+    return st;
+}
+
+void SCH16T_StopPeriodic(SCH16T_HandleTypeDef *dev)
+{
+    if (dev != NULL)
+        dev->periodic = false;
+}
+
+void SCH16T_TimerTick(SCH16T_HandleTypeDef *dev)
+{
+    uint32_t saved;
+
+    if (dev == NULL)
+        return;
+    SCH16T_ENTER_CRITICAL(saved);
+    process(dev);
+    if (dev->periodic) {
+        if (dev->busy) {
+            if (dev->op == OP_READ)
+                dev->stats.overruns++;         /* last read still running */
+        } else if (!dev->initialized) {
+            if ((int32_t)(HAL_GetTick() - dev->retryAt) >= 0) {
+                dev->stats.restarts++;
+                (void)do_init(dev);
+            }
+        } else if (dev->failStreak >= SCH16T_TICK_MAX_FAILS) {
+            dev->failStreak = 0U;
+            dev->stats.restarts++;
+            (void)do_init(dev);
+        } else {
+            (void)do_read(dev, SCH16T_TICK_READ_TIMEOUT_MS, false);
+        }
+    }
+    SCH16T_EXIT_CRITICAL(saved);
+}
+
+void SCH16T_GetStats(const SCH16T_HandleTypeDef *dev, SCH16T_Stats *out)
+{
+    uint32_t saved;
+
+    if (dev == NULL || out == NULL)
+        return;
+    SCH16T_ENTER_CRITICAL(saved);
+    *out = dev->stats;
+    SCH16T_EXIT_CRITICAL(saved);
 }
 
 bool SCH16T_SPI_TxRxCpltCallback(SPI_HandleTypeDef *hspi)

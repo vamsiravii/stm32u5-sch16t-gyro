@@ -3,10 +3,14 @@
  * @brief   Murata SCH16T-K01 gyroscope + accelerometer driver for the STM32U5
  *          HAL — non-blocking, SPI (SafeSPI v2.0, 48-bit frames).
  *
- * Same pattern as the non-blocking RM3100 driver: every start function
- * returns at once, interrupt-driven SPI transfers do the work, and
- * SCH16T_Process() (called from the main loop) times the waits. No function
- * here calls HAL_Delay or a blocking SPI transfer.
+ * Two ways to run it, neither of which waits:
+ *   Timer mode (recommended): call SCH16T_TimerTick() from a timer
+ *   interrupt, e.g. TIM6 at 100 Hz. Each tick starts one read, the SPI
+ *   interrupts finish it and dataCallback hands over the sample. Start-up
+ *   and recovery also run from the tick. The main loop does nothing.
+ *   Manual mode: start operations yourself and call SCH16T_Process() from
+ *   the main loop, as with the non-blocking RM3100 driver.
+ * No function here calls HAL_Delay or a blocking SPI transfer.
  *
  * It uses only SPI and GPIO, and defines no I2C or EXTI callbacks, so it can
  * sit in the same project as the RM3100 and BMI088 drivers (I2C).
@@ -140,6 +144,12 @@
 #define SCH16T_CS_GAP_US         1    /* CS high time between frames (data
                                          sheet: 750 ns after a write)         */
 
+/* Timer mode */
+#define SCH16T_TICK_READ_TIMEOUT_MS  5U   /* one read: ~50 us at 10 MHz      */
+#define SCH16T_TICK_MAX_FAILS        10U  /* failed reads in a row before the
+                                             driver runs Init again (as PX4) */
+#define SCH16T_TICK_INIT_RETRY_MS    1000U /* wait before retrying a failed Init */
+
 /* Check that each sensor-data response is for the register that was asked
  * for (catches a lost frame). The echo position comes from the data sheet's
  * example frames; set to 0 if StartRead fails with SCH16T_ERR_FRAME on a
@@ -189,6 +199,14 @@ typedef struct {
     uint32_t tick;       /* HAL tick when the read finished                   */
 } SCH16T_Data;
 
+/* Timer-mode counters (SCH16T_GetStats). */
+typedef struct {
+    uint32_t samples;     /* reads completed since StartPeriodic            */
+    uint32_t readErrors;  /* reads that failed                              */
+    uint32_t overruns;    /* ticks that found the previous read still busy  */
+    uint32_t restarts;    /* Init runs started by the tick (first one too)  */
+} SCH16T_Stats;
+
 /* Status registers, as read by SCH16T_ReadStatus (0xFFFF = all good). */
 typedef struct {
     uint16_t sum;        /* STAT_SUM      */
@@ -210,7 +228,7 @@ struct SCH16T_Item;     /* internal */
  * its first operation until SCH16T_DeInit(): use a static or global
  * handle, not a local variable.
  * ----------------------------------------------------------------------- */
-typedef struct {
+typedef struct SCH16T_Handle {
     SPI_HandleTypeDef  *hspi;       /* master, mode 0, 8-bit, MSB first,
                                        SCK <= 10 MHz, SPI interrupt enabled */
     GPIO_TypeDef       *csPort;     /* chip select (output, start high)     */
@@ -229,6 +247,11 @@ typedef struct {
     uint8_t             gyroFilter;  /* SCH16T_FILTER_xxx (0 = 68 Hz)       */
     uint8_t             accFilter;   /* SCH16T_FILTER_xxx (0 = 68 Hz)       */
     uint8_t             decimation;  /* SCH16T_DEC_xxx (0 = 11.8 kHz)       */
+
+    /* Called from the SPI interrupt each time a new measurement is ready
+     * (optional, NULL = none). Collect it with SCH16T_GetData(). Keep it
+     * short: it runs in interrupt context. */
+    void (*dataCallback)(struct SCH16T_Handle *dev);
 
     /* ---- Driver state: do not modify ---- */
     volatile bool          busy;       /* operation running                   */
@@ -259,6 +282,10 @@ typedef struct {
     volatile bool          newData;    /* data not yet collected              */
     uint32_t               sampleCount;/* reads completed since Init          */
     SCH16T_StatusRegs      status;     /* last status read                    */
+    volatile bool          periodic;   /* timer mode on                       */
+    uint8_t                failStreak; /* failed reads in a row               */
+    uint32_t               retryAt;    /* HAL tick for the next Init attempt  */
+    SCH16T_Stats           stats;      /* timer-mode counters                 */
 } SCH16T_HandleTypeDef;
 
 /* -----------------------------------------------------------------------
@@ -289,12 +316,38 @@ SCH16T_Status SCH16T_ReadStatus(SCH16T_HandleTypeDef *dev);
 SCH16T_Status SCH16T_DeInit(SCH16T_HandleTypeDef *dev);
 
 /* -----------------------------------------------------------------------
- * Keep operations moving
+ * Timer mode: a fixed sample rate, all from interrupts
  * ----------------------------------------------------------------------- */
 
-/** Call regularly (main loop). Times the waits, watches the DRY pin,
- *  retries a frame the SPI was too busy to start, and enforces the
- *  timeouts. Never waits itself. */
+/** Turn timer mode on (counters cleared). From the next SCH16T_TimerTick
+ *  the driver starts Init by itself, then reads once per tick. Returns at
+ *  once; SCH16T_ERROR for a bad handle or settings (see GetError). */
+SCH16T_Status SCH16T_StartPeriodic(SCH16T_HandleTypeDef *dev);
+
+/** Turn timer mode off; a read in progress still finishes. */
+void SCH16T_StopPeriodic(SCH16T_HandleTypeDef *dev);
+
+/** Call from your timer interrupt (e.g. HAL_TIM_PeriodElapsedCallback for
+ *  a 100 Hz TIM6); the sample rate is the tick rate. Each tick:
+ *    - moves start-up waits and timeouts on (as SCH16T_Process),
+ *    - once ready, starts one read of gyro, accel and temperature
+ *      (no DRY wait); dataCallback runs when it completes,
+ *    - runs Init when needed: at the start, again SCH16T_TICK_INIT_RETRY_MS
+ *      after a failed Init, and after SCH16T_TICK_MAX_FAILS failed reads.
+ *  Give the timer and SPI interrupts the same NVIC priority. */
+void SCH16T_TimerTick(SCH16T_HandleTypeDef *dev);
+
+/** Copy the timer-mode counters. */
+void SCH16T_GetStats(const SCH16T_HandleTypeDef *dev, SCH16T_Stats *out);
+
+/* -----------------------------------------------------------------------
+ * Keep operations moving (manual mode)
+ * ----------------------------------------------------------------------- */
+
+/** Manual mode: call regularly (main loop). Times the waits, watches the
+ *  DRY pin, retries a frame the SPI was too busy to start, and enforces
+ *  the timeouts. Never waits itself. Not needed in timer mode, where
+ *  SCH16T_TimerTick does this. */
 void SCH16T_Process(SCH16T_HandleTypeDef *dev);
 
 /** Forward the HAL SPI callbacks here. Each returns true if the transfer
