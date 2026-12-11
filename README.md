@@ -28,17 +28,24 @@ The driver uses only SPI and GPIO, so it can share a project with the RM3100 and
 
 ## 1. Wiring
 
+From the data sheet's pin table (section 3.10):
+
 | SCH16T pin | Connect to |
 |---|---|
 | 19 MISO, 21 SCK, 23 MOSI | SPI MISO / SCK / MOSI |
 | 22 CS | Any GPIO output (the driver toggles it) |
-| 20 DRY_SYNC | Optional: a GPIO input. With it, reads wait for fresh data |
-| 6 EXTRESN | Optional: a GPIO output. With it, Init resets the chip with a pulse instead of a soft reset |
+| 20 DRY_SYNC | Optional: a GPIO input. With it, reads wait for fresh data. If unused, leave it open (internal pull-down) |
+| 6 EXTRESN | Optional: a GPIO output. With it, Init resets the chip with a pulse instead of a soft reset. If unused, leave it open (internal pull-up) or tie it to VDDIO |
 | 3 TA9, 4 TA8 | GND (SPI address 0) |
-| 8, 17 V3P3 | 3.0–3.6 V |
-| 18 VDDIO | 1.7–3.6 V (3.3 V to match the STM32) |
-| 1, 9, 12, 13, 16, 24 | GND |
-| 10/11 VREGA, 14/15 VREGD | Regulator capacitors, per the application circuit in the full data sheet (section 8.1) |
+| 5, 7 (reserved) | **GND** |
+| 2 (N.C.) | Leave open |
+| 8, 17 V3P3 | 3.0–3.6 V supply |
+| 18 VDDIO | 1.7–3.6 V I/O supply (3.3 V to match the STM32) |
+| 9, 12, 13, 16 GND; 1, 24 heatsink | GND |
+| 10 VREGA2 + 11 VREGA | Join the two pins on the PCB, with the 2.5 V regulator's external capacitor |
+| 14 VREGD2 + 15 VREGD | Join the two pins on the PCB, with the 1.5 V regulator's external capacitor |
+
+For pins 10/11 and 14/15 the data sheet only says "External capacitor connection ... Connected in PCB". Take the capacitor values and the exact connection from the application circuit in the full data sheet; the short one doesn't include it.
 
 ## 2. CubeMX settings
 
@@ -93,7 +100,10 @@ What it does:
 
 Open **Window → Show View → Live Expressions** and add these:
 
-- `sch16t_test_status`: `PASS (running)`, `CHECK: gyro offset`, `CHECK: accel not 1 g`, or `INIT FAIL e=NN r=0xRR`. `e` is an `SCH16T_Error` number and `r` is the register involved.
+- `sch16t_test_status`:
+  - `INIT...`, then `RUNNING - keep still` while it averages.
+  - `PASS (running)`, `CHECK: gyro offset` or `CHECK: accel not 1 g` once the check is done.
+  - `INIT FAIL e=NN r=0xRR`: `e` is an `SCH16T_Error` number (table below) and `r` is the register involved. `INIT REFUSED ...` means a wrong setting or SPI configuration; that one isn't retried.
 - `sch16t_gyro_dps`, `sch16t_acc_mps2`, `sch16t_temp_c`: live values.
 - `sch16t_gyro_bias_dps`, `sch16t_g_mps2`: results of the stationary check.
 - `sch16t_samples`, `sch16t_errors`, `sch16t_restarts`, `sch16t_comp_id`, `sch16t_asic_id`.
@@ -163,13 +173,15 @@ Check `SCH16T_GetResult()` once `SCH16T_IsBusy()` goes false. On a failure, `SCH
 | `gyroFilter`, `accFilter` | `SCH16T_FILTER_13HZ`, `30HZ`, `68HZ`, `235HZ`, `280HZ`, `370HZ`, `BYPASS` | 68 Hz |
 | `decimation` | `SCH16T_DEC_738HZ`, `1475HZ`, `2950HZ`, `5900HZ`, `11800HZ` (output rate of the values read) | 11.8 kHz |
 
-The range is fixed at ±300 °/s and ±80 m/s². That gives 1600 LSB per °/s, 3200 LSB per m/s² and 100 LSB per °C.
+The measurement range is fixed at the defaults, ±300 °/s and ±80 m/s². That gives 1600 LSB per °/s, 3200 LSB per m/s² and 100 LSB per °C (data sheet tables 4, 6 and 8).
+
+The temperature is the chip's own and only accurate to ±15 °C (data sheet table 8). It's fine for spotting trends, but not as a precise temperature sensor.
 
 ### Error codes (`SCH16T_GetError`)
 
 | Code | Meaning | Usual cause |
 |---|---|---|
-| 1 `PARAM` | Bad handle or setting | Missing `hspi`/`csPort`, reserved filter code |
+| 1 `PARAM` | Bad handle or setting | Missing `hspi`/`csPort`, filter code 6, decimation above 4, more than 4 sensors |
 | 2 `SPI_CONFIG` | SPI not master / mode 0 / 8-bit / MSB first | CubeMX settings |
 | 3 `NOT_READY` | Read before a successful Init | |
 | 4 `SPI` | HAL refused the transfer or reported an error | SPI not initialised |
@@ -195,7 +207,7 @@ After a `TIMEOUT` from a frame that never completed, re-initialise the SPI (`HAL
 
 - **Frames:** the SCH16T uses SafeSPI 48-bit frames with a CRC-8 on every frame. It answers each request during the *next* frame. The driver tracks what each frame asked for and checks every answer's CRC, its command-error bit and, for sensor data, the register echo and status bits.
 - **Saturation:** reported in `SCH16T_Data.saturated`, not as an error.
-- **Start-up sequence:** wait 250 ms → reset → 250 ms → read IDs → write filter/decimation (and DRY enable) → `EN_SENSOR` → 250 ms → read status to clear flags → `EOI` → 5 ms → read status twice (must all be 0xFFFF) → read settings back. This is the order in the data sheet and in the PX4 driver.
+- **Start-up sequence:** wait 250 ms → reset → 250 ms → read IDs → write filter/decimation (and DRY enable) → `EN_SENSOR` → 250 ms → read status to clear flags → `EOI` → 5 ms → read status twice (must all be 0xFFFF) → read settings back. This is the order in the data sheet and in the PX4 driver. It takes about 760 ms. With EXTRESN wired, the reset pulse replaces the first wait, so it takes about 510 ms.
 - **One operation at a time per handle.** Several sensors can share one SPI bus with separate CS pins (up to `SCH16T_MAX_DEVICES` = 4). A frame that finds the SPI busy with another device waits and is retried by `SCH16T_Process`, with its CS kept high.
 
 ## 8. Notes and assumptions
@@ -205,7 +217,7 @@ After a `TIMEOUT` from a frame that never completed, re-initialise the SPI (`HAL
   - The start-up order and status checks follow PX4's SCH16T driver (BSD-3-Clause), which runs on SCH16T-K01 boards.
 - **Register echo:** its position in responses (bits 44:37) is read off the data sheet's example frames, and the driver only checks it on sensor-data reads. If a working sensor fails every read with `SCH16T_ERR_FRAME`, compile with `-DSCH16T_CHECK_ADDR_ECHO=0`.
 - **Temperature:** sits in the top 16 bits of the 20-bit field, as in PX4.
-- **Range:** other ranges (±125, ±62.5 °/s) aren't offered, because their sensitivities are only in the full data sheet.
+- **Range:** other ranges (±125, ±62.5 °/s) aren't offered. The short data sheet doesn't give their sensitivities, and I couldn't confirm them.
 - **Not yet tested on the board.** The first things to check there are that Init succeeds, the IDs, and that `sch16t_g_mps2` is about 9.8.
 
 ## 9. Tests
