@@ -248,7 +248,7 @@ After a `TIMEOUT` from a frame that never completed, re-initialise the SPI (`HAL
 ## 6. Using it with the RM3100 and BMI088 code
 
 - **Callbacks:** this driver forwards the **SPI** callbacks. The RM3100 and BMI088 code use the **I2C** callbacks, so nothing clashes. Both combined builds were linked and checked: the HAL's SPI callback lands in this driver, and the I2C callbacks are untouched.
-- **Same TIM6:** the BMI088 project already has TIM6 at 100 Hz starting each BMI088 read. Add `SCH16T_TimerTick(&gyro);` to its `HAL_TIM_PeriodElapsedCallback` and both sensors are read on the same tick, the BMI088 over I2C and the SCH16T over SPI. Keep TIM6, I2C2 and SPI at the same priority (all 0), as that project's comment already requires.
+- **Same TIM6:** the BMI088 project already has TIM6 at 100 Hz starting each BMI088 read. Add `SCH16T_TimerTick(&gyro);` to its `HAL_TIM_PeriodElapsedCallback` and both sensors are read on the same tick, the BMI088 over I2C and the SCH16T over SPI. Keep TIM6, I2C2 and the SPI at the same priority (all 0). That project's comment already requires it for TIM6 and I2C2; the SPI joins them.
 - **Manual mode:** call `SCH16T_Process(&gyro)` next to `RM3100_Process(&mag)`. Neither waits, so their order doesn't matter.
 - **Globals:** every bring-up test global starts with `sch16t_`. They don't collide with the RM3100 test's `test_status`, `single`, `cont` and `cmp`.
 - **Interrupt time:** a read is 8 SPI frames. Each frame's completion interrupt checks the response (table CRC) and starts the next frame, including a 1 µs CS-high gap the sensor needs between frames. Your projects run the CPU at 4 MHz (MSI), so at 100 Hz this is a noticeable but small share of CPU time. I haven't measured it on the board; a faster system clock shrinks it.
@@ -257,8 +257,8 @@ After a `TIMEOUT` from a frame that never completed, re-initialise the SPI (`HAL
 
 - **Frames:** the SCH16T uses SafeSPI 48-bit frames with a CRC-8 on every frame. It answers each request during the *next* frame. The driver tracks what each frame asked for and checks every answer's CRC, its command-error bit and, for sensor data, the register echo and status bits.
 - **Saturation:** reported in `SCH16T_Data.saturated`, not as an error.
-- **Start-up sequence:** wait 250 ms → reset → 250 ms → read IDs → write filter/decimation (and DRY enable) → `EN_SENSOR` → 250 ms → read status to clear flags → `EOI` → 5 ms → read status twice (must all be 0xFFFF) → read settings back. This is the order in the data sheet and in the PX4 driver. It takes about 760 ms. With EXTRESN wired, the reset pulse replaces the first wait, so it takes about 510 ms.
-- **One operation at a time per handle.** Several sensors can share one SPI bus with separate CS pins (up to `SCH16T_MAX_DEVICES` = 4). A frame that finds the SPI busy with another device waits and is retried by `SCH16T_Process`, with its CS kept high.
+- **Start-up sequence:** wait 250 ms → reset → 250 ms → read IDs → write filter/decimation (and DRY enable) → `EN_SENSOR` → 250 ms → read status to clear flags → `EOI` → 5 ms → read status twice (must all be 0xFFFF) → read settings back. This is the order in the data sheet and in the PX4 driver. It takes about 760 ms. With EXTRESN wired, the reset pulse replaces the first wait, so it takes about 510 ms. In timer mode the waits are checked once per tick, which adds a few tens of milliseconds.
+- **One operation at a time per handle.** Several sensors can share one SPI bus with separate CS pins (up to `SCH16T_MAX_DEVICES` = 4). A frame that finds the SPI busy with another device keeps its CS high and is retried by the next timer tick (timer mode) or `SCH16T_Process` (manual mode). In timer mode a busy SPI can therefore delay a reading by one tick; give the gyro its own SPI if every reading counts.
 
 ## 8. Notes and assumptions
 
